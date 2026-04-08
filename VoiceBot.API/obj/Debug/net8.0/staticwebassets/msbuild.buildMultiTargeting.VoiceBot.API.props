@@ -1,3 +1,0 @@
-﻿<Project>
-  <Import Project="../build/VoiceBot.API.props" />
-</Project>
