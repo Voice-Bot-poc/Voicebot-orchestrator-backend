@@ -1,6 +1,11 @@
+using System.Reflection;
 using VoiceBot.Application.Interfaces;
+using VoiceBot.Application.Options;
 using VoiceBot.Application.Services;
+using VoiceBot.API.Services;
 using VoiceBot.Infrastructure.Backends;
+using VoiceBot.Infrastructure.ExternalApis;
+using VoiceBot.Infrastructure.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -21,7 +26,15 @@ logger.LogInformation("🚀 Starting VoiceBot API...");
 // -----------------------------------------------------------------------
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
+builder.Services.AddSwaggerGen(options =>
+{
+    var xmlFile = $"{Assembly.GetExecutingAssembly().GetName().Name}.xml";
+    var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFile);
+    if (File.Exists(xmlPath))
+    {
+        options.IncludeXmlComments(xmlPath, includeControllerXmlComments: true);
+    }
+});
 
 logger.LogInformation("✅ Controllers and Swagger configured");
 
@@ -37,6 +50,13 @@ builder.Services.AddHttpClient("PythonPipeline", client =>
     client.Timeout = TimeSpan.FromMinutes(5);
 
     logger.LogInformation("🌐 PythonPipeline HttpClient configured with BaseUrl: {BaseUrl}", baseUrl);
+});
+
+builder.Services.AddHttpClient("MetaGraphApi", client =>
+{
+    var baseUrl = builder.Configuration["Meta:Api:BaseUrl"] ?? "https://graph.facebook.com";
+    client.BaseAddress = new Uri(baseUrl);
+    client.Timeout = TimeSpan.FromSeconds(15);
 });
 
 // -----------------------------------------------------------------------
@@ -77,6 +97,15 @@ switch (pipelineMode)
 // -----------------------------------------------------------------------
 builder.Services.AddScoped<IVoiceOrchestrator, VoiceOrchestrator>();
 logger.LogInformation("🎯 VoiceOrchestrator registered");
+
+builder.Services.Configure<MetaApiOptions>(builder.Configuration.GetSection("Meta:Api"));
+builder.Services.Configure<MetaWebhookOptions>(builder.Configuration.GetSection("Meta:Webhook"));
+builder.Services.Configure<WebRtcOptions>(builder.Configuration.GetSection("WebRtc"));
+
+builder.Services.AddSingleton<ISessionManager, SessionManager>();
+builder.Services.AddSingleton<IMetaApiService, MetaApiService>();
+builder.Services.AddSingleton<IWebRtcHandler, WebRtcHandler>();
+builder.Services.AddHostedService<SessionCleanupService>();
 
 // -----------------------------------------------------------------------
 // CORS
@@ -120,3 +149,5 @@ logger.LogInformation("🚦 Middleware pipeline configured");
 // -----------------------------------------------------------------------
 logger.LogInformation("🔥 VoiceBot API is running...");
 app.Run();
+
+public partial class Program { }

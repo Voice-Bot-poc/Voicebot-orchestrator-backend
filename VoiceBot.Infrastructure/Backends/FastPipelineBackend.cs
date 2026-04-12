@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
@@ -40,9 +41,11 @@ public sealed class FastPipelineBackend : ILlmBackend
         string audioFileName,
         CancellationToken ct = default)
     {
+        var payloadBytes = PrepareAudioPayload(audioBytes, audioFileName);
+
         _logger.LogInformation(
-            "FastPipelineBackend: sending {Bytes} bytes, session={Session}, file={File}",
-            audioBytes.Length, sessionId, audioFileName);
+            "FastPipelineBackend: sending {Bytes} bytes (prepared from {OriginalBytes}), session={Session}, file={File}",
+            payloadBytes.Length, audioBytes.Length, sessionId, audioFileName);
 
         // Build multipart/form-data matching the Python endpoint's expected form fields:
         //   - "session_id" : string
@@ -51,7 +54,7 @@ public sealed class FastPipelineBackend : ILlmBackend
 
         formContent.Add(new StringContent(sessionId), "session_id");
 
-        var fileContent = new ByteArrayContent(audioBytes);
+        var fileContent = new ByteArrayContent(payloadBytes);
         fileContent.Headers.ContentType =
             new System.Net.Http.Headers.MediaTypeHeaderValue("audio/octet-stream");
         formContent.Add(fileContent, "audio_file", audioFileName);
@@ -151,6 +154,64 @@ public sealed class FastPipelineBackend : ILlmBackend
             AudioFormat:  body.AudioFormat,
             LatencyMs:    body.LatencyMs ?? new Dictionary<string, int>()
         );
+    }
+
+    private byte[] PrepareAudioPayload(byte[] audioBytes, string audioFileName)
+    {
+        var isWavName = audioFileName.EndsWith(".wav", StringComparison.OrdinalIgnoreCase);
+        var hasWavHeader = HasWavHeader(audioBytes);
+
+        if (!isWavName || hasWavHeader)
+        {
+            return audioBytes;
+        }
+
+        _logger.LogInformation(
+            "FastPipelineBackend: wrapping raw PCM in WAV container for file={File}",
+            audioFileName);
+
+        return WrapPcmWithWavHeader(audioBytes, sampleRate: 16000, channels: 1);
+    }
+
+    private static bool HasWavHeader(byte[] data)
+    {
+        if (data.Length < 12)
+        {
+            return false;
+        }
+
+        return data[0] == (byte)'R' && data[1] == (byte)'I' && data[2] == (byte)'F' && data[3] == (byte)'F'
+            && data[8] == (byte)'W' && data[9] == (byte)'A' && data[10] == (byte)'V' && data[11] == (byte)'E';
+    }
+
+    private static byte[] WrapPcmWithWavHeader(byte[] pcmData, int sampleRate, int channels)
+    {
+        const int bytesPerSample = 2; // PCM16
+        var dataSize = pcmData.Length;
+        var fileSize = 36 + dataSize;
+
+        using var ms = new MemoryStream();
+        using var writer = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true);
+
+        writer.Write(Encoding.ASCII.GetBytes("RIFF"));
+        writer.Write(fileSize);
+        writer.Write(Encoding.ASCII.GetBytes("WAVE"));
+
+        writer.Write(Encoding.ASCII.GetBytes("fmt "));
+        writer.Write(16);
+        writer.Write((ushort)1);
+        writer.Write((ushort)channels);
+        writer.Write(sampleRate);
+        writer.Write(sampleRate * channels * bytesPerSample);
+        writer.Write((ushort)(channels * bytesPerSample));
+        writer.Write((ushort)(bytesPerSample * 8));
+
+        writer.Write(Encoding.ASCII.GetBytes("data"));
+        writer.Write(dataSize);
+        writer.Write(pcmData);
+        writer.Flush();
+
+        return ms.ToArray();
     }
 
     // ---------------------------------------------------------------------------

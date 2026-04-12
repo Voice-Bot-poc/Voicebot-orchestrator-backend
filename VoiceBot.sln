@@ -11,6 +11,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VoiceBot.Infrastructure", "
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VoiceBot.Domain", "VoiceBot.Domain\VoiceBot.Domain.csproj", "{A1525911-1D59-472B-8261-D815ED1B6214}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VoiceBot.Tests", "VoiceBot.Tests\VoiceBot.Tests.csproj", "{A92E26A6-2012-4A57-9A1A-A58C85689D5A}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -36,5 +38,9 @@ Global
 		{A1525911-1D59-472B-8261-D815ED1B6214}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{A1525911-1D59-472B-8261-D815ED1B6214}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{A1525911-1D59-472B-8261-D815ED1B6214}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A92E26A6-2012-4A57-9A1A-A58C85689D5A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A92E26A6-2012-4A57-9A1A-A58C85689D5A}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A92E26A6-2012-4A57-9A1A-A58C85689D5A}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A92E26A6-2012-4A57-9A1A-A58C85689D5A}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal
