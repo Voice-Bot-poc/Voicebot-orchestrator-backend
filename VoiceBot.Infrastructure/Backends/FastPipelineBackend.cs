@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -130,6 +131,21 @@ public sealed class FastPipelineBackend : ILlmBackend
                 (int)response.StatusCode, stage, detail);
 
             throw new PipelineException(stage, detail);
+        }
+
+        if (response.StatusCode == HttpStatusCode.NoContent)
+        {
+            _logger.LogInformation(
+                "FastPipelineBackend: pipeline busy for session={Session}; dropping current chunk.",
+                sessionId);
+
+            return new LlmBackendResponse(
+                Transcript: string.Empty,
+                ResponseText: string.Empty,
+                AudioBase64: string.Empty,
+                AudioFormat: "wav",
+                LatencyMs: new Dictionary<string, int>()
+            );
         }
 
         // Deserialize the Python response envelope.

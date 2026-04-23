@@ -24,6 +24,11 @@ namespace VoiceBot.Application.Services;
 
 public sealed class WebRtcHandler : IWebRtcHandler
 {
+    private const int WebRtcOpusSampleRate = 48000;
+    private const int PipelinePcmSampleRate = 16000;
+    private const int MonoChannels = 1;
+    private const int MinPipelineChunkBytes = 160000;
+
     private sealed class PeerSession
     {
         public required string CallId { get; init; }
@@ -67,6 +72,43 @@ public sealed class WebRtcHandler : IWebRtcHandler
 
     public async Task<string> InitializeSessionAsync(string callId, string sdpOffer, CancellationToken cancellationToken = default)
     {
+        PurgeInactiveSessions();
+
+        if (_sessionManager.TryGet(callId, out var existingSession) && existingSession is not null)
+        {
+            lock (existingSession.SyncRoot)
+            {
+                existingSession.PendingChunks.Clear();
+                existingSession.ChunkCount = 0;
+                existingSession.AudioBuffer.CurrentLength = 0;
+                if (existingSession.AudioBuffer.Buffer.Length > 0)
+                {
+                    Array.Clear(existingSession.AudioBuffer.Buffer, 0, existingSession.AudioBuffer.Buffer.Length);
+                }
+            }
+
+            lock (_peerLock)
+            {
+                if (_peerSessions.TryGetValue(callId, out var stalePeer))
+                {
+                    try
+                    {
+                        stalePeer.PeerConnection.Close("reinit");
+                        stalePeer.PeerConnection.Dispose();
+                        stalePeer.DisposeBuffers();
+                    }
+                    catch
+                    {
+                    }
+
+                    _peerSessions.Remove(callId);
+                }
+            }
+
+            StopKeepAlive(callId);
+            _logger.LogInformation("WebRtcHandler: reset stale buffers before initializing new session callId={CallId}", callId);
+        }
+
         var activeCount = _sessionManager.GetAll().Count(s => s.IsActive);
         if (activeCount >= _options.Value.MaxConcurrentCalls)
         {
@@ -137,7 +179,9 @@ public sealed class WebRtcHandler : IWebRtcHandler
         localSdp = HardenSdpForMeta(localSdp, _options.Value.PublicIp);
         _logger.LogInformation("WebRtcHandler: hardened SDP answer for callId={CallId}:{NewLine}{Sdp}", callId, Environment.NewLine, localSdp);
 
-        var chunkBytes = ComputeChunkBytes(_options.Value.InputSampleRate, _options.Value.AudioChunkDuration);
+        var chunkBytes = Math.Max(
+            ComputeChunkBytes(_options.Value.InputSampleRate, _options.Value.AudioChunkDuration),
+            MinPipelineChunkBytes);
 
         var session = _sessionManager.CreateOrUpdate(callId, sdpOffer);
         session.SdpAnswer = localSdp;
@@ -279,6 +323,10 @@ public sealed class WebRtcHandler : IWebRtcHandler
         session.IsActive = false;
         session.PendingChunks.Clear();
         session.AudioBuffer.CurrentLength = 0;
+        if (session.AudioBuffer.Buffer.Length > 0)
+        {
+            Array.Clear(session.AudioBuffer.Buffer, 0, session.AudioBuffer.Buffer.Length);
+        }
 
         lock (_peerLock)
         {
@@ -305,6 +353,54 @@ public sealed class WebRtcHandler : IWebRtcHandler
 
         _logger.LogInformation("WebRtcHandler: ended callId={CallId}, reason={Reason}", callId, reason);
         await _metaApiService.NotifyDisconnectAsync(callId, reason, cancellationToken);
+    }
+
+    private void PurgeInactiveSessions()
+    {
+        var staleSessions = _sessionManager
+            .GetAll()
+            .Where(s => !s.IsActive)
+            .ToArray();
+
+        foreach (var stale in staleSessions)
+        {
+            lock (stale.SyncRoot)
+            {
+                stale.PendingChunks.Clear();
+                stale.ChunkCount = 0;
+                stale.AudioBuffer.CurrentLength = 0;
+                if (stale.AudioBuffer.Buffer.Length > 0)
+                {
+                    Array.Clear(stale.AudioBuffer.Buffer, 0, stale.AudioBuffer.Buffer.Length);
+                }
+            }
+
+            _sessionManager.TryRemove(stale.CallId, out _);
+
+            lock (_peerLock)
+            {
+                if (_peerSessions.TryGetValue(stale.CallId, out var stalePeer))
+                {
+                    try
+                    {
+                        stalePeer.PeerConnection.Close("stale_session_purge");
+                        stalePeer.PeerConnection.Dispose();
+                        stalePeer.DisposeBuffers();
+                    }
+                    catch
+                    {
+                    }
+
+                    _peerSessions.Remove(stale.CallId);
+                }
+
+                _preAcceptSent.Remove(stale.CallId);
+                _acceptSent.Remove(stale.CallId);
+            }
+
+            StopKeepAlive(stale.CallId);
+            _logger.LogInformation("WebRtcHandler: purged inactive session buffers callId={CallId}", stale.CallId);
+        }
     }
 
     public WebRtcSessionState? GetSessionState(string callId)
@@ -342,6 +438,8 @@ public sealed class WebRtcHandler : IWebRtcHandler
 
                 try
                 {
+                    // Keep comfort-noise RTP flowing while upstream STT/LLM work is in progress.
+                    StartKeepAlive(session.CallId);
                     var (_, text, audio) = await orchestrator.ProcessAudioAsync(request);
                     _logger.LogInformation(
                         "WebRtcHandler: processed callId={CallId} chunk={Chunk} replyChars={ReplyChars} audioBytes={AudioBytes}",
@@ -676,7 +774,7 @@ public sealed class WebRtcHandler : IWebRtcHandler
     {
         try
         {
-            await BufferIncomingPcmAsync(callId, rented.AsMemory(0, length), 16000);
+            await BufferIncomingPcmAsync(callId, rented.AsMemory(0, length), PipelinePcmSampleRate);
         }
         finally
         {
@@ -729,7 +827,7 @@ public sealed class WebRtcHandler : IWebRtcHandler
         const float gainMultiplier = 1.5f;
 
         #pragma warning disable CS0618
-        var encoder = new OpusEncoder(48000, 1, OpusApplication.OPUS_APPLICATION_AUDIO);
+        var encoder = new OpusEncoder(WebRtcOpusSampleRate, MonoChannels, OpusApplication.OPUS_APPLICATION_AUDIO);
         #pragma warning restore CS0618
         var encodedBuffer = new byte[4000];
         var pcmFrame = new short[samplesPerFrame];
@@ -812,6 +910,15 @@ public sealed class WebRtcHandler : IWebRtcHandler
         }
     }
 
+    private static void FillComfortNoiseFrame(short[] samples)
+    {
+        // Very low-level pseudo-random noise keeps RTP/audio activity alive without audible speech.
+        for (var i = 0; i < samples.Length; i++)
+        {
+            samples[i] = (short)Random.Shared.Next(-3, 4);
+        }
+    }
+
     private void StartKeepAlive(string callId)
     {
         if (string.IsNullOrWhiteSpace(callId))
@@ -829,26 +936,11 @@ public sealed class WebRtcHandler : IWebRtcHandler
         _ = Task.Run(async () =>
         {
             #pragma warning disable CS0618
-            var encoder = new OpusEncoder(48000, 1, OpusApplication.OPUS_APPLICATION_AUDIO);
+            var encoder = new OpusEncoder(WebRtcOpusSampleRate, MonoChannels, OpusApplication.OPUS_APPLICATION_AUDIO);
             #pragma warning restore CS0618
 
-            var silencePcm = new short[960]; // 20ms @ 48kHz mono.
+            var comfortNoisePcm = new short[960]; // 20ms @ 48kHz mono.
             var encoded = new byte[4000];
-            var encodedLength = encoder.Encode(
-                silencePcm.AsSpan(),
-                silencePcm.Length,
-                encoded.AsSpan(),
-                encoded.Length);
-
-            if (encodedLength <= 0)
-            {
-                _logger.LogWarning("WebRtcHandler: keepalive encoder produced empty payload callId={CallId}", callId);
-                StopKeepAlive(callId);
-                return;
-            }
-
-            var payload = new byte[encodedLength];
-            Buffer.BlockCopy(encoded, 0, payload, 0, encodedLength);
 
             try
             {
@@ -865,6 +957,21 @@ public sealed class WebRtcHandler : IWebRtcHandler
                         break;
                     }
 
+                    FillComfortNoiseFrame(comfortNoisePcm);
+                    var encodedLength = encoder.Encode(
+                        comfortNoisePcm.AsSpan(),
+                        comfortNoisePcm.Length,
+                        encoded.AsSpan(),
+                        encoded.Length);
+
+                    if (encodedLength <= 0)
+                    {
+                        await Task.Delay(20, cts.Token);
+                        continue;
+                    }
+
+                    var payload = new byte[encodedLength];
+                    Buffer.BlockCopy(encoded, 0, payload, 0, encodedLength);
                     peer.PeerConnection.SendAudio(960u, payload);
                     await Task.Delay(20, cts.Token);
                 }
@@ -962,8 +1069,8 @@ public sealed class WebRtcHandler : IWebRtcHandler
             using var wavStream = new MemoryStream(audioBytes);
             using var wavReader = new WaveFileReader(wavStream);
 
-            if (wavReader.WaveFormat.SampleRate == 48000 &&
-                wavReader.WaveFormat.Channels == 1 &&
+            if (wavReader.WaveFormat.SampleRate == WebRtcOpusSampleRate &&
+                wavReader.WaveFormat.Channels == MonoChannels &&
                 wavReader.WaveFormat.BitsPerSample == 16)
             {
                 using var directPcm = new MemoryStream();
@@ -982,7 +1089,7 @@ public sealed class WebRtcHandler : IWebRtcHandler
                 return pcmBytes;
             }
 
-            var targetFormat = new WaveFormat(48000, 16, 1);
+            var targetFormat = new WaveFormat(WebRtcOpusSampleRate, 16, MonoChannels);
             using var resampler = new MediaFoundationResampler(wavReader, targetFormat)
             {
                 ResamplerQuality = 60

@@ -22,6 +22,7 @@ public class AudioUploadRequest
 public class VoiceController : ControllerBase
 {
     private static readonly ConcurrentDictionary<string, byte> _activeCallIds = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, string> _callerNumbersByCallId = new(StringComparer.Ordinal);
 
     private readonly IVoiceOrchestrator _orchestrator;
     private readonly IWebRtcHandler _webRtcHandler;
@@ -110,6 +111,7 @@ public class VoiceController : ControllerBase
             return Ok(new
             {
                 sessionId,                // echo back so the frontend can reuse it
+                callerNumber = TryGetCallerNumber(sessionId),
                 text,
                 audioBase64 = Convert.ToBase64String(audio ?? Array.Empty<byte>()),
             });
@@ -211,6 +213,8 @@ public class VoiceController : ControllerBase
         [FromBody] MetaWebhookEnvelope payload,
         [FromHeader(Name = "X-Webhook-Token")] string? webhookToken)
     {
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
         if (!IsWebhookAuthorized(webhookToken))
         {
             _logger.LogWarning("VoiceController: webhook authorization failed.");
@@ -222,20 +226,31 @@ public class VoiceController : ControllerBase
         {
             var callId = offer.Id!;
             var remoteSdp = offer.Session!.Sdp!;
+            var callerNumber = offer.ExtractCallerNumber() ?? payload.FindCallerNumber();
+
+            if (!string.IsNullOrWhiteSpace(callerNumber))
+            {
+                _callerNumbersByCallId[callId] = callerNumber;
+            }
 
             if (!_activeCallIds.TryAdd(callId, 0))
             {
                 _logger.LogWarning("VoiceController: duplicate webhook offer ignored callId={CallId}", callId);
-                return Ok(new { accepted = true, callId, eventType = "offer_duplicate" });
+                return Ok(new { accepted = true, callId, callerNumber, eventType = "offer_duplicate" });
             }
 
-            _logger.LogInformation("VoiceController: webhook offer callId={CallId}", callId);
+            _logger.LogInformation("VoiceController: webhook offer callId={CallId} caller={Caller}", callId, callerNumber ?? "(unknown)");
 
             _ = Task.Run(async () =>
             {
+                var initStopwatch = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
                     await _webRtcHandler.InitializeSessionAsync(callId, remoteSdp);
+                    _logger.LogInformation(
+                        "VoiceController: InitializeSessionAsync completed callId={CallId} elapsedMs={ElapsedMs}",
+                        callId,
+                        initStopwatch.ElapsedMilliseconds);
                 }
                 catch (Exception ex)
                 {
@@ -244,7 +259,12 @@ public class VoiceController : ControllerBase
                 }
             });
 
-            return Ok(new { accepted = true, callId, eventType = "offer" });
+            _logger.LogInformation(
+                "VoiceController: webhook offer accepted callId={CallId} caller={Caller} elapsedMs={ElapsedMs}",
+                callId,
+                callerNumber ?? "(unknown)",
+                stopwatch.ElapsedMilliseconds);
+            return Ok(new { accepted = true, callId, callerNumber, eventType = "offer" });
         }
 
         var disconnect = payload.FindDisconnectOrEnded();
@@ -264,16 +284,20 @@ public class VoiceController : ControllerBase
                 finally
                 {
                     _activeCallIds.TryRemove(callId, out _);
+                    _callerNumbersByCallId.TryRemove(callId, out _);
                 }
             });
 
-            return Ok(new { accepted = true, callId, eventType = "disconnect" });
+            return Ok(new { accepted = true, callId, callerNumber = TryGetCallerNumber(callId), eventType = "disconnect" });
         }
 
         _logger.LogWarning(
             "VoiceController: webhook accepted but no actionable event found. entryCount={EntryCount} details={Details}",
             payload.Entry?.Count ?? 0,
             payload.GetDiagnosticsSummary());
+        _logger.LogInformation(
+            "VoiceController: webhook no-op elapsedMs={ElapsedMs}",
+            stopwatch.ElapsedMilliseconds);
         return Ok(new { accepted = true, eventType = "ignored" });
     }
 
@@ -305,6 +329,8 @@ public class VoiceController : ControllerBase
     [HttpPost("webhook/calls/{callId}/media")]
     public async Task<IActionResult> ReceiveCallMedia(string callId, [FromBody] MetaMediaPayload payload)
     {
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
         if (!_webRtcHandler.GetSessionState(callId)?.IsActive ?? true)
         {
             _logger.LogWarning("VoiceController: media received for unknown callId={CallId}", callId);
@@ -327,6 +353,12 @@ public class VoiceController : ControllerBase
         }
 
         await _webRtcHandler.HandleIncomingAudioAsync(callId, audioBytes, payload.SampleRate);
+        _logger.LogInformation(
+            "VoiceController: media ingested callId={CallId} bytes={Bytes} sampleRate={SampleRate} elapsedMs={ElapsedMs}",
+            callId,
+            audioBytes.Length,
+            payload.SampleRate,
+            stopwatch.ElapsedMilliseconds);
         return Ok(new { accepted = true, bytes = audioBytes.Length });
     }
 
@@ -359,6 +391,18 @@ public class VoiceController : ControllerBase
         }
 
         return authorized;
+    }
+
+    private static string? TryGetCallerNumber(string? callId)
+    {
+        if (string.IsNullOrWhiteSpace(callId))
+        {
+            return null;
+        }
+
+        return _callerNumbersByCallId.TryGetValue(callId, out var number)
+            ? number
+            : null;
     }
 
     private static string FingerprintToken(string? token)

@@ -64,6 +64,19 @@ public sealed class MetaCallEvent
     [JsonPropertyName("direction")]
     public string? Direction { get; set; }
 
+    // Meta call payloads may expose caller identity via one of these fields.
+    [JsonPropertyName("from")]
+    public string? From { get; set; }
+
+    [JsonPropertyName("wa_id")]
+    public string? WaId { get; set; }
+
+    [JsonPropertyName("caller")]
+    public string? Caller { get; set; }
+
+    [JsonPropertyName("from_phone_number")]
+    public string? FromPhoneNumber { get; set; }
+
     [JsonPropertyName("timestamp")]
     public string? Timestamp { get; set; }
 
@@ -82,6 +95,9 @@ public sealed class MetaCallSession
 
 public static class MetaWebhookEnvelopeExtensions
 {
+    private const int MinPhoneDigits = 8;
+    private const int MaxPhoneDigits = 15;
+
     private static IEnumerable<MetaCallEvent> EnumerateCalls(MetaWebhookEnvelope envelope)
     {
         return envelope.Entry
@@ -106,6 +122,89 @@ public static class MetaWebhookEnvelopeExtensions
 
         // Fallback: any call event carrying an SDP blob.
         return calls.FirstOrDefault(c => !string.IsNullOrWhiteSpace(c.Session?.Sdp));
+    }
+
+    public static string? ExtractCallerNumber(this MetaCallEvent call)
+    {
+        return FirstValidPhone(call.From, call.FromPhoneNumber, call.Caller, call.WaId);
+    }
+
+    public static string? FindCallerNumber(this MetaWebhookEnvelope envelope)
+    {
+        var calls = EnumerateCalls(envelope)
+            .Where(c => !string.IsNullOrWhiteSpace(c.Id))
+            .ToList();
+
+        var fromOffer = calls
+            .Where(c => string.Equals(c.Event, "offer", StringComparison.OrdinalIgnoreCase))
+            .Select(c => c.ExtractCallerNumber())
+            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+
+        if (!string.IsNullOrWhiteSpace(fromOffer))
+        {
+            return fromOffer;
+        }
+
+        return calls
+            .Select(c => c.ExtractCallerNumber())
+            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+    }
+
+    private static string? FirstNonEmpty(params string?[] values)
+    {
+        foreach (var value in values)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? FirstValidPhone(params string?[] values)
+    {
+        foreach (var value in values)
+        {
+            var normalized = NormalizePhone(value);
+            if (!string.IsNullOrWhiteSpace(normalized))
+            {
+                return normalized;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? NormalizePhone(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var trimmed = raw.Trim();
+        if (trimmed.StartsWith("wacid.", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var hasLeadingPlus = trimmed.StartsWith('+');
+        var digitsOnly = new string(trimmed.Where(char.IsDigit).ToArray());
+
+        if (digitsOnly.Length < MinPhoneDigits || digitsOnly.Length > MaxPhoneDigits)
+        {
+            return null;
+        }
+
+        // Reject identifiers that contain alphabetic characters and are not pure phones.
+        if (trimmed.Any(char.IsLetter))
+        {
+            return null;
+        }
+
+        return hasLeadingPlus ? $"+{digitsOnly}" : digitsOnly;
     }
 
     public static MetaCallEvent? FindDisconnectOrEnded(this MetaWebhookEnvelope envelope)
