@@ -1,4 +1,3 @@
-using System.Text;
 using Microsoft.Extensions.Logging;
     using VoiceBot.Application.Interfaces;
     using VoiceBot.Domain.Exceptions;
@@ -14,7 +13,7 @@ using Microsoft.Extensions.Logging;
     ///   "PipelineMode" in config. This class never changes regardless of which backend is active.
     ///
     /// Clean Architecture rule: ILogger is the only "infrastructure-ish" type allowed here
-    /// because it's a first-class .NET abstraction. No HttpClient, no JSON, no DB contexts.
+    /// because it's a first-class .NET abstraction.
     /// </summary>
     public class VoiceOrchestrator : IVoiceOrchestrator
     {
@@ -44,7 +43,6 @@ using Microsoft.Extensions.Logging;
             LlmBackendResponse result;
             try
             {
-                // string audiobytestostring = Encoding.UTF8.GetString(request.AudioData);
                 result = await _backend.ProcessAsync(sessionId, request.AudioData, request.FileName);
             }
             catch (PipelineException)

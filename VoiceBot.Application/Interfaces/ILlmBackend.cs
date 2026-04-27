@@ -34,7 +34,7 @@ public record LlmBackendResponse(
 /// Abstraction over any voice-processing backend (Python pipeline, WhatsApp team, etc.).
 ///
 /// Clean Architecture rule: this interface lives in Application, not Domain,
-/// because it orchestrates infrastructure-level IO (HTTP calls).
+/// because it orchestrates infrastructure-level IO.
 /// Domain should remain free of any IO abstractions.
 /// </summary>
 public interface ILlmBackend
@@ -50,7 +50,7 @@ public interface ILlmBackend
     /// <param name="audioFileName">
     /// Original filename (with extension) — lets the backend detect the audio codec.
     /// </param>
-    /// <param name="ct">Propagates request cancellation from the HTTP pipeline.</param>
+    /// <param name="ct">Propagates request cancellation from the caller.</param>
     Task<LlmBackendResponse> ProcessAsync(
         string sessionId,
         byte[] audioBytes,

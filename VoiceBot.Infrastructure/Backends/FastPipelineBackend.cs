@@ -9,12 +9,12 @@ namespace VoiceBot.Infrastructure.Backends;
 
 public sealed class FastPipelineBackend : ILlmBackend
 {
-    private readonly HttpClient _http;
+    private readonly string _pythonBaseUrl;
     private readonly ILogger<FastPipelineBackend> _logger;
 
-    public FastPipelineBackend(HttpClient http, ILogger<FastPipelineBackend> logger)
+    public FastPipelineBackend(string pythonBaseUrl, ILogger<FastPipelineBackend> logger)
     {
-        _http = http;
+        _pythonBaseUrl = pythonBaseUrl;
         _logger = logger;
     }
 
@@ -119,10 +119,7 @@ public sealed class FastPipelineBackend : ILlmBackend
 
     private Uri BuildWebSocketUri()
     {
-        var baseAddress = _http.BaseAddress
-            ?? throw new PipelineException("configuration", "PythonPipeline BaseAddress is not configured.");
-
-        var httpUri = new Uri(baseAddress, "/ws/session");
+        var httpUri = new Uri(new Uri(_pythonBaseUrl), "/ws/session");
         var builder = new UriBuilder(httpUri)
         {
             Scheme = httpUri.Scheme == Uri.UriSchemeHttps ? "wss" : "ws",
