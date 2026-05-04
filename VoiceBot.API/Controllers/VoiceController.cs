@@ -2,8 +2,15 @@ using Microsoft.AspNetCore.Mvc;
 using VoiceBot.Application.Services;
 using VoiceBot.Domain.Exceptions;
 using VoiceBot.Domain.Models;
+using Microsoft.AspNetCore.Http; // This provides IFormFile
 
 namespace VoiceBot.API.Controllers;
+
+public class AudioUploadRequest
+{
+    public IFormFile File { get; set; }
+    public string SessionId { get; set; }
+}
 
 [ApiController]
 [Route("api/[controller]")]
@@ -21,12 +28,15 @@ public class VoiceController : ControllerBase
     }
 
     /// <summary>
-    /// Accepts an audio file and returns the LLM text reply + TTS audio (base64).
+    /// Accepts an audio file and returns TTS audio.
     /// POST /api/voice/process
     /// </summary>
     [HttpPost("process")]
-    public async Task<IActionResult> ProcessAudio([FromForm] IFormFile file, [FromForm] string sessionId)
+    [Consumes("multipart/form-data")]
+    public async Task<IActionResult> ProcessAudio([FromForm] AudioUploadRequest req)
     {
+        var file = req.File;
+        var sessionId = req.SessionId;
         // ------------------------------------------------------------------
         // 📨 Request Validation
         // ------------------------------------------------------------------
@@ -61,7 +71,7 @@ public class VoiceController : ControllerBase
         {
             _logger.LogInformation("⚙️ Sending audio to orchestrator");
 
-            var (query, text, audio) = await _orchestrator.ProcessAudioAsync(request);
+            var (_, text, audio) = await _orchestrator.ProcessAudioAsync(request);
 
             stopwatch.Stop();
 
@@ -72,12 +82,7 @@ public class VoiceController : ControllerBase
                 audio?.Length ?? 0
             );
 
-            return Ok(new
-            {
-                sessionId,                // echo back so the frontend can reuse it
-                text,
-                audioBase64 = Convert.ToBase64String(audio ?? Array.Empty<byte>()),
-            });
+            return File(audio ?? Array.Empty<byte>(), "audio/mpeg");
         }
         catch (PipelineException ex)
         {
@@ -109,3 +114,4 @@ public class VoiceController : ControllerBase
         }
     }
 }
+ 

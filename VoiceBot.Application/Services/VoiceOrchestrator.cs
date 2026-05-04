@@ -1,4 +1,3 @@
-using System.Text;
 using Microsoft.Extensions.Logging;
     using VoiceBot.Application.Interfaces;
     using VoiceBot.Domain.Exceptions;
@@ -14,7 +13,7 @@ using Microsoft.Extensions.Logging;
     ///   "PipelineMode" in config. This class never changes regardless of which backend is active.
     ///
     /// Clean Architecture rule: ILogger is the only "infrastructure-ish" type allowed here
-    /// because it's a first-class .NET abstraction. No HttpClient, no JSON, no DB contexts.
+    /// because it's a first-class .NET abstraction.
     /// </summary>
     public class VoiceOrchestrator : IVoiceOrchestrator
     {
@@ -44,7 +43,6 @@ using Microsoft.Extensions.Logging;
             LlmBackendResponse result;
             try
             {
-                // string audiobytestostring = Encoding.UTF8.GetString(request.AudioData);
                 result = await _backend.ProcessAsync(sessionId, request.AudioData, request.FileName);
             }
             catch (PipelineException)
@@ -71,14 +69,9 @@ using Microsoft.Extensions.Logging;
                 "VoiceOrchestrator: completed session={Session}, transcript='{Transcript}', format={Format}",
                 sessionId, result.Transcript, result.AudioFormat);
 
-            // Decode the base64 audio string back to bytes for the response model.
-            byte[] audioBytes = string.IsNullOrWhiteSpace(result.AudioBase64)
-                ? Array.Empty<byte>()
-                : Convert.FromBase64String(result.AudioBase64);
-
             // Return the LLM's response text (not the transcript) as the "text" field,
             // because that is what the end-user hears read back to them.
-            return (result.Transcript, result.ResponseText, audioBytes);
+            return (result.Transcript, result.ResponseText, result.AudioBytes);
         }
 
         // ---------------------------------------------------------------------------

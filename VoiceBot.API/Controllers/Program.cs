@@ -4,9 +4,6 @@ using VoiceBot.Infrastructure.Backends;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// -----------------------------------------------------------------------
-// ✅ LOGGING CONFIGURATION
-// -----------------------------------------------------------------------
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 
@@ -14,73 +11,47 @@ var logger = LoggerFactory
     .Create(logging => logging.AddConsole())
     .CreateLogger("Program");
 
-logger.LogInformation("🚀 Starting VoiceBot API...");
+logger.LogInformation("Starting VoiceBot API...");
 
-// -----------------------------------------------------------------------
-// Controllers & API explorer
-// -----------------------------------------------------------------------
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
-logger.LogInformation("✅ Controllers and Swagger configured");
+logger.LogInformation("Controllers and Swagger configured");
 
-// -----------------------------------------------------------------------
-// HttpClient Configuration
-// -----------------------------------------------------------------------
-builder.Services.AddHttpClient("PythonPipeline", client =>
-{
-    var baseUrl = builder.Configuration["PythonPipeline:BaseUrl"]
-        ?? throw new InvalidOperationException("Missing config key: PythonPipeline:BaseUrl");
-
-    client.BaseAddress = new Uri(baseUrl);
-    client.Timeout = TimeSpan.FromMinutes(5);
-
-    logger.LogInformation("🌐 PythonPipeline HttpClient configured with BaseUrl: {BaseUrl}", baseUrl);
-});
-
-// -----------------------------------------------------------------------
-// Pipeline Mode Selection
-// -----------------------------------------------------------------------
 var pipelineMode = builder.Configuration["PipelineMode"] ?? "Fast";
 
-logger.LogInformation("⚙️ Selected Pipeline Mode: {PipelineMode}", pipelineMode);
+logger.LogInformation("Selected Pipeline Mode: {PipelineMode}", pipelineMode);
 
 switch (pipelineMode)
 {
     case "Fast":
         builder.Services.AddScoped<ILlmBackend>(sp =>
         {
-            var factory = sp.GetRequiredService<IHttpClientFactory>();
-            var http = factory.CreateClient("PythonPipeline");
+            var baseUrl = builder.Configuration["PythonPipeline:BaseUrl"]
+                ?? throw new InvalidOperationException("Missing config key: PythonPipeline:BaseUrl");
             var backendLogger = sp.GetRequiredService<ILogger<FastPipelineBackend>>();
 
-            backendLogger.LogInformation("🧠 FastPipelineBackend initialized");
+            backendLogger.LogInformation("FastPipelineBackend initialized");
 
-            return new FastPipelineBackend(http, backendLogger);
+            return new FastPipelineBackend(baseUrl, backendLogger);
         });
         break;
 
     case "WhatsAppTeam":
         builder.Services.AddScoped<ILlmBackend, WhatsAppTeamBackend>();
-        logger.LogWarning("⚠️ Using WhatsAppTeamBackend (may be incomplete)");
+        logger.LogWarning("Using WhatsAppTeamBackend (may be incomplete)");
         break;
 
     default:
-        logger.LogError("❌ Invalid PipelineMode: {PipelineMode}", pipelineMode);
+        logger.LogError("Invalid PipelineMode: {PipelineMode}", pipelineMode);
         throw new InvalidOperationException(
             $"Unknown PipelineMode '{pipelineMode}'. Valid values: \"Fast\", \"WhatsAppTeam\".");
 }
 
-// -----------------------------------------------------------------------
-// Orchestrator
-// -----------------------------------------------------------------------
 builder.Services.AddScoped<IVoiceOrchestrator, VoiceOrchestrator>();
-logger.LogInformation("🎯 VoiceOrchestrator registered");
+logger.LogInformation("VoiceOrchestrator registered");
 
-// -----------------------------------------------------------------------
-// CORS
-// -----------------------------------------------------------------------
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowFrontend", policy =>
@@ -92,18 +63,12 @@ builder.Services.AddCors(options =>
     });
 });
 
-logger.LogInformation("🌍 CORS policy configured");
+logger.LogInformation("CORS policy configured");
 
-// -----------------------------------------------------------------------
-// Build App
-// -----------------------------------------------------------------------
 var app = builder.Build();
 
-logger.LogInformation("🏗️ Application built successfully");
+logger.LogInformation("Application built successfully");
 
-// -----------------------------------------------------------------------
-// Middleware pipeline
-// -----------------------------------------------------------------------
 app.UseCors("AllowFrontend");
 
 app.UseSwagger();
@@ -113,10 +78,7 @@ app.UseHttpsRedirection();
 app.UseAuthorization();
 app.MapControllers();
 
-logger.LogInformation("🚦 Middleware pipeline configured");
+logger.LogInformation("Middleware pipeline configured");
+logger.LogInformation("VoiceBot API is running...");
 
-// -----------------------------------------------------------------------
-// Run App
-// -----------------------------------------------------------------------
-logger.LogInformation("🔥 VoiceBot API is running...");
 app.Run();
