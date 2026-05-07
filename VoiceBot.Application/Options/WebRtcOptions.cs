@@ -16,6 +16,7 @@ public sealed class WebRtcOptions
     public int AudioChunkDuration { get; set; } = 2500;
     public int SessionTtlMinutes { get; set; } = 30;
     public int InputSampleRate { get; set; } = 16000;
+    public float TtsOutputGainMultiplier { get; set; } = 2.0f;
     public string PublicIp { get; set; } = string.Empty;
 }
 

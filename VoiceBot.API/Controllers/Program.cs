@@ -131,6 +131,30 @@ var app = builder.Build();
 logger.LogInformation("🏗️ Application built successfully");
 
 // -----------------------------------------------------------------------
+// WebRTC Configuration Validation (Bug 3 fix)
+// -----------------------------------------------------------------------
+var webRtcOptions = builder.Configuration.GetSection("WebRtc").Get<WebRtcOptions>();
+if (webRtcOptions != null)
+{
+    var turnServerCount = webRtcOptions.TurnServers?.Count ?? 0;
+    if (turnServerCount == 0)
+    {
+        logger.LogWarning(
+            "⚠️  [CRITICAL] No TURN servers configured in WebRtc:TurnServers. " +
+            "Calls will FAIL if Meta's edge nodes cannot reach your server's public IP directly. " +
+            "Configure at least one TURN server for production reliability. " +
+            "See appsettings.json for the template.");
+    }
+    else
+    {
+        logger.LogInformation("✅ TURN servers configured: {TurnServerCount}", turnServerCount);
+    }
+
+    var stunServerCount = webRtcOptions.StunServers?.Count ?? 0;
+    logger.LogInformation("✅ STUN servers configured: {StunServerCount}", stunServerCount);
+}
+
+// -----------------------------------------------------------------------
 // Middleware pipeline
 // -----------------------------------------------------------------------
 app.UseCors("AllowFrontend");

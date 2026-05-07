@@ -55,6 +55,7 @@ public sealed class WebRtcHandler : IWebRtcHandler
     private readonly HashSet<string> _preAcceptSent = new(StringComparer.Ordinal);
     private readonly HashSet<string> _acceptSent = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _keepAliveTasks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _firstRtpTcs = new(StringComparer.Ordinal);
 
     public WebRtcHandler(
         ISessionManager sessionManager,
@@ -105,6 +106,9 @@ public sealed class WebRtcHandler : IWebRtcHandler
                 }
             }
 
+            // Clean up first RTP TCS for this call
+            _firstRtpTcs.TryRemove(callId, out _);
+
             StopKeepAlive(callId);
             _logger.LogInformation("WebRtcHandler: reset stale buffers before initializing new session callId={CallId}", callId);
         }
@@ -154,7 +158,7 @@ public sealed class WebRtcHandler : IWebRtcHandler
 
         var answer = peerConnection.createAnswer(null);
         await peerConnection.setLocalDescription(answer);
-        await WaitForIceGatheringCompleteAsync(peerConnection, TimeSpan.FromSeconds(15), cancellationToken);
+        await WaitForIceGatheringCompleteAsync(peerConnection, TimeSpan.FromSeconds(8), cancellationToken);
 
         if (peerConnection.iceGatheringState != RTCIceGatheringState.complete)
         {
@@ -203,6 +207,10 @@ public sealed class WebRtcHandler : IWebRtcHandler
             };
         }
 
+        // Initialize first RTP detection task for this call
+        var firstRtpTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _firstRtpTcs.TryAdd(callId, firstRtpTcs);
+
         var shouldSendPreAccept = false;
         lock (_peerLock)
         {
@@ -229,7 +237,34 @@ public sealed class WebRtcHandler : IWebRtcHandler
                 {
                     _logger.LogInformation("WebRtcHandler: ACCEPT sent successfully - call picked up for callId={CallId}", callId);
                     StartKeepAlive(callId);
-                    await PlayGreetingAsync(callId, cancellationToken);
+                    
+                    // Wait for first RTP packet (indicating DTLS is ready) or timeout after 10 seconds
+                    if (_firstRtpTcs.TryGetValue(callId, out var rtpTcs))
+                    {
+                        var completedTask = await Task.WhenAny(rtpTcs.Task, Task.Delay(10000, cancellationToken));
+                        if (completedTask == rtpTcs.Task && rtpTcs.Task.IsCompletedSuccessfully)
+                        {
+                            _logger.LogInformation(
+                                "WebRtcHandler: first RTP packet received, DTLS confirmed for callId={CallId}",
+                                callId);
+                            await PlayGreetingAsync(callId, cancellationToken);
+                        }
+                        else
+                        {
+                            _logger.LogWarning(
+                                "WebRtcHandler: no RTP received within 10 seconds after ACCEPT; no DTLS confirmation for callId={CallId}",
+                                callId);
+                            await EndSessionAsync(callId, "no_rtp_after_accept", cancellationToken);
+                        }
+                    }
+                    else
+                    {
+                        // Fallback if TCS not found
+                        _logger.LogWarning(
+                            "WebRtcHandler: first RTP TCS not found for callId={CallId}; playing greeting anyway",
+                            callId);
+                        await PlayGreetingAsync(callId, cancellationToken);
+                    }
                 }
                 else
                 {
@@ -349,6 +384,9 @@ public sealed class WebRtcHandler : IWebRtcHandler
             _acceptSent.Remove(callId);
         }
 
+        // Clean up first RTP TCS
+        _firstRtpTcs.TryRemove(callId, out _);
+
         StopKeepAlive(callId);
 
         _logger.LogInformation("WebRtcHandler: ended callId={CallId}, reason={Reason}", callId, reason);
@@ -396,6 +434,7 @@ public sealed class WebRtcHandler : IWebRtcHandler
 
                 _preAcceptSent.Remove(stale.CallId);
                 _acceptSent.Remove(stale.CallId);
+                _firstRtpTcs.TryRemove(stale.CallId, out _);
             }
 
             StopKeepAlive(stale.CallId);
@@ -522,6 +561,12 @@ public sealed class WebRtcHandler : IWebRtcHandler
                 mediaType,
                 rtpPacket.Payload.Length,
                 rtpPacket.Header.SequenceNumber);
+
+            // Signal first RTP packet (DTLS handshake is complete)
+            if (_firstRtpTcs.TryGetValue(callId, out var rtpTcs))
+            {
+                rtpTcs.TrySetResult(true);
+            }
 
             _ = Task.Run(async () =>
             {
@@ -816,15 +861,16 @@ public sealed class WebRtcHandler : IWebRtcHandler
         }
 
         _logger.LogInformation(
-            "WebRtcHandler: sending TTS over RTP callId={CallId}, sourceBytes={SourceBytes}, pcm48kBytes={PcmBytes}",
+            "WebRtcHandler: sending TTS over RTP callId={CallId}, sourceBytes={SourceBytes}, pcm48kBytes={PcmBytes}, gain={Gain}",
             callId,
             ttsAudioBytes.Length,
-            pcm48k.Length);
+            pcm48k.Length,
+            Math.Max(1f, _options.Value.TtsOutputGainMultiplier));
 
         const int samplesPerFrame = 960; // 20ms at 48kHz.
         const int bytesPerSample = 2;    // PCM16 mono.
         const int frameBytes = samplesPerFrame * bytesPerSample;
-        const float gainMultiplier = 1.5f;
+        var gainMultiplier = Math.Max(1f, _options.Value.TtsOutputGainMultiplier);
 
         #pragma warning disable CS0618
         var encoder = new OpusEncoder(WebRtcOpusSampleRate, MonoChannels, OpusApplication.OPUS_APPLICATION_AUDIO);
@@ -1166,6 +1212,12 @@ public sealed class WebRtcHandler : IWebRtcHandler
         foreach (var stun in options.StunServers)
         {
             servers.Add(new RTCIceServer { urls = stun });
+        }
+
+        // Ensure at least two STUN servers for redundancy (Bug 1 fix)
+        if (!servers.Any(s => s.urls?.Contains("stun1.l.google.com") ?? false))
+        {
+            servers.Add(new RTCIceServer { urls = "stun:stun1.l.google.com:19302" });
         }
 
         foreach (var turn in options.TurnServers)
