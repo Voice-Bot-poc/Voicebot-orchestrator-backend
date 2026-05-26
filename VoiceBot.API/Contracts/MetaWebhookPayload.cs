@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace VoiceBot.API.Contracts;
 
@@ -95,8 +96,9 @@ public sealed class MetaCallSession
 
 public static class MetaWebhookEnvelopeExtensions
 {
-    private const int MinPhoneDigits = 8;
+    private const int MinPhoneDigits = 10;
     private const int MaxPhoneDigits = 15;
+    private static readonly Regex DigitRunRegex = new(@"\d{10,15}", RegexOptions.Compiled);
 
     private static IEnumerable<MetaCallEvent> EnumerateCalls(MetaWebhookEnvelope envelope)
     {
@@ -126,7 +128,12 @@ public static class MetaWebhookEnvelopeExtensions
 
     public static string? ExtractCallerNumber(this MetaCallEvent call)
     {
-        return FirstValidPhone(call.From, call.FromPhoneNumber, call.Caller, call.WaId);
+        return FirstValidPhone(
+            call.From,
+            call.FromPhoneNumber,
+            call.Caller,
+            call.WaId,
+            ExtractPhoneFromWacid(call.WaId));
     }
 
     public static string? FindCallerNumber(this MetaWebhookEnvelope envelope)
@@ -175,6 +182,66 @@ public static class MetaWebhookEnvelopeExtensions
         }
 
         return null;
+    }
+
+    private static string? ExtractPhoneFromWacid(string? wacid)
+    {
+        if (string.IsNullOrWhiteSpace(wacid))
+        {
+            return null;
+        }
+
+        var token = wacid.Trim();
+        if (token.StartsWith("wacid.", StringComparison.OrdinalIgnoreCase))
+        {
+            token = token[6..];
+        }
+
+        var decoded = TryBase64Decode(token);
+        var decodedCandidate = ExtractDigitRun(decoded);
+        if (!string.IsNullOrWhiteSpace(decodedCandidate))
+        {
+            return decodedCandidate;
+        }
+
+        return ExtractDigitRun(token);
+    }
+
+    private static string? TryBase64Decode(string token)
+    {
+        try
+        {
+            var decodedBytes = Convert.FromBase64String(PadBase64(token));
+            return System.Text.Encoding.UTF8.GetString(decodedBytes);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string PadBase64(string token)
+    {
+        var remainder = token.Length % 4;
+        return remainder switch
+        {
+            2 => token + "==",
+            3 => token + "=",
+            _ => token
+        };
+    }
+
+    private static string? ExtractDigitRun(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        return DigitRunRegex.Matches(text)
+            .Select(match => match.Value)
+            .OrderByDescending(value => value.Length)
+            .FirstOrDefault();
     }
 
     private static string? NormalizePhone(string? raw)

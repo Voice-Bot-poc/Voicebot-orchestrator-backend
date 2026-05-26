@@ -14,6 +14,14 @@ public sealed class MetaApiService : IMetaApiService
     private readonly IOptions<MetaApiOptions> _metaApiOptions;
     private readonly ILogger<MetaApiService> _logger;
 
+    private sealed record MetaRequestContext(
+        string ApiVersion,
+        string PhoneNumberId,
+        string AccessToken,
+        string RequestUri,
+        string FullUrl,
+        AuthenticationHeaderValue Authorization);
+
     public MetaApiService(
         IHttpClientFactory httpClientFactory,
         IOptions<MetaApiOptions> metaApiOptions,
@@ -53,23 +61,26 @@ public sealed class MetaApiService : IMetaApiService
         };
 
         var client = _httpClientFactory.CreateClient("MetaGraphApi");
-        var options = _metaApiOptions.Value;
-        var requestUri = BuildCallsRequestUri();
-        var fullUrl = BuildFullUrl(client, requestUri);
+        var context = BuildMetaRequestContext(client);
         var payloadJson = JsonSerializer.Serialize(payload);
 
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, requestUri)
+            using var request = new HttpRequestMessage(HttpMethod.Post, context.RequestUri)
             {
                 Content = JsonContent.Create(payload)
             };
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", options.AccessToken);
+            request.Headers.Authorization = context.Authorization;
+            LogMetaAuthDebug("pre_accept", trimmedCallId, context, request);
+            if (!EnsureAuthHeaderPresent("pre_accept", trimmedCallId, context, request))
+            {
+                return false;
+            }
 
             _logger.LogInformation(
                 "MetaApiService: sending pre_accept callId={CallId} url={Url} payload={Payload}",
                 trimmedCallId,
-                fullUrl,
+                context.FullUrl,
                 payloadJson);
 
             using var response = await client.SendAsync(request, cancellationToken);
@@ -89,10 +100,11 @@ public sealed class MetaApiService : IMetaApiService
             }
 
             _logger.LogWarning(
-                "MetaApiService: pre_accept failed callId={CallId} status={Status} fbtrace_id={FbTraceId}",
+                "MetaApiService: pre_accept failed callId={CallId} status={Status} fbtrace_id={FbTraceId} body={Body}",
                 trimmedCallId,
                 (int)response.StatusCode,
-                fbTraceId);
+                fbTraceId,
+                responseBody);
             return false;
         }
         catch (Exception ex)
@@ -192,21 +204,119 @@ public sealed class MetaApiService : IMetaApiService
         return await SendCallActionAsync(trimmedCallId, "terminate", payload, cancellationToken);
     }
 
-    private string BuildCallsRequestUri()
+    private MetaRequestContext BuildMetaRequestContext(HttpClient client)
     {
         var options = _metaApiOptions.Value;
-        if (string.IsNullOrWhiteSpace(options.PhoneNumberId))
+        var apiVersion = NormalizeApiVersion(options.ApiVersion);
+        var phoneNumberId = (options.PhoneNumberId ?? string.Empty).Trim();
+        var token = SanitizeAccessToken(options.AccessToken);
+
+        if (string.IsNullOrWhiteSpace(phoneNumberId))
         {
             throw new InvalidOperationException("Meta:Api:PhoneNumberId is required.");
         }
 
-        return $"{options.ApiVersion}/{options.PhoneNumberId}/calls";
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            throw new InvalidOperationException("Meta:Api:AccessToken is required.");
+        }
+
+        if (!apiVersion.Equals("v25.0", StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogWarning(
+                "[META AUTH DEBUG] Graph API version is {ApiVersion}; WhatsApp Calling API has been validated with v25.0 in this service.",
+                apiVersion);
+        }
+
+        var requestUri = $"{apiVersion}/{phoneNumberId}/calls";
+        var fullUrl = BuildFullUrl(client, requestUri);
+        return new MetaRequestContext(
+            apiVersion,
+            phoneNumberId,
+            token,
+            requestUri,
+            fullUrl,
+            new AuthenticationHeaderValue("Bearer", token));
     }
 
     private static string BuildFullUrl(HttpClient client, string requestUri)
     {
         var baseUrl = client.BaseAddress?.ToString().TrimEnd('/') ?? string.Empty;
         return string.IsNullOrWhiteSpace(baseUrl) ? requestUri : $"{baseUrl}/{requestUri}";
+    }
+
+    private static string NormalizeApiVersion(string? apiVersion)
+    {
+        var version = (apiVersion ?? string.Empty).Trim().Trim('/');
+        return string.IsNullOrWhiteSpace(version) ? "v25.0" : version;
+    }
+
+    private static string SanitizeAccessToken(string? token)
+    {
+        var sanitized = (token ?? string.Empty).Trim();
+        const string bearerPrefix = "Bearer ";
+        while (sanitized.StartsWith(bearerPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            sanitized = sanitized[bearerPrefix.Length..].Trim();
+        }
+
+        return sanitized;
+    }
+
+    private static string TokenPrefix(string token)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            return "(empty)";
+        }
+
+        return token[..Math.Min(10, token.Length)];
+    }
+
+    private void LogMetaAuthDebug(
+        string action,
+        string callId,
+        MetaRequestContext context,
+        HttpRequestMessage request)
+    {
+        var auth = request.Headers.Authorization;
+        _logger.LogWarning(
+            "[META AUTH DEBUG] action={Action} callId={CallId} authPresent={AuthPresent} scheme={Scheme} tokenPrefix={Prefix} url={Url} graphVersion={GraphVersion} phoneNumberId={PhoneNumberId}",
+            action,
+            callId,
+            auth is not null,
+            auth?.Scheme ?? "(missing)",
+            TokenPrefix(context.AccessToken),
+            request.RequestUri,
+            context.ApiVersion,
+            context.PhoneNumberId);
+    }
+
+    private bool EnsureAuthHeaderPresent(
+        string action,
+        string callId,
+        MetaRequestContext context,
+        HttpRequestMessage request)
+    {
+        var auth = request.Headers.Authorization;
+        if (auth is not null &&
+            auth.Scheme.Equals("Bearer", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(auth.Parameter) &&
+            !auth.Parameter.TrimStart().StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        _logger.LogCritical(
+            "[META AUTH DEBUG] missing_or_invalid_auth_header action={Action} callId={CallId} auth={Auth} tokenPrefix={Prefix} url={Url} graphVersion={GraphVersion} phoneNumberId={PhoneNumberId}",
+            action,
+            callId,
+            auth?.ToString() ?? "(missing)",
+            TokenPrefix(context.AccessToken),
+            context.FullUrl,
+            context.ApiVersion,
+            context.PhoneNumberId);
+        return false;
     }
 
     private async Task<bool> SendCallActionAsync(
@@ -216,31 +326,34 @@ public sealed class MetaApiService : IMetaApiService
         CancellationToken cancellationToken)
     {
         var client = _httpClientFactory.CreateClient("MetaGraphApi");
-        var options = _metaApiOptions.Value;
-        var requestUri = BuildCallsRequestUri();
-        var fullUrl = BuildFullUrl(client, requestUri);
+        var context = BuildMetaRequestContext(client);
         var payloadJson = JsonSerializer.Serialize(payload);
 
         for (var attempt = 1; attempt <= 3; attempt++)
         {
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Post, requestUri)
+                using var request = new HttpRequestMessage(HttpMethod.Post, context.RequestUri)
                 {
                     Content = JsonContent.Create(payload)
                 };
 
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", options.AccessToken);
+                request.Headers.Authorization = context.Authorization;
+                LogMetaAuthDebug(action, trimmedCallId, context, request);
+                if (!EnsureAuthHeaderPresent(action, trimmedCallId, context, request))
+                {
+                    return false;
+                }
 
                 _logger.LogInformation(
                     "MetaApiService: sending action callId={CallId} action={Action} attempt={Attempt} url={Url} payload={Payload}",
                     trimmedCallId,
                     action,
                     attempt,
-                    fullUrl,
+                    context.FullUrl,
                     payloadJson);
 
-                _logger.LogInformation("MetaApiService: final request URL={Url}", fullUrl);
+                _logger.LogInformation("MetaApiService: final request URL={Url}", context.FullUrl);
 
                 using var response = await client.SendAsync(request, cancellationToken);
                 if (response.IsSuccessStatusCode)
@@ -250,7 +363,7 @@ public sealed class MetaApiService : IMetaApiService
                         trimmedCallId,
                         action,
                         attempt,
-                        fullUrl);
+                        context.FullUrl);
                     return true;
                 }
 
@@ -262,7 +375,7 @@ public sealed class MetaApiService : IMetaApiService
                     action,
                     (int)response.StatusCode,
                     attempt,
-                    fullUrl,
+                    context.FullUrl,
                     fbTraceId,
                     body);
 
@@ -278,7 +391,7 @@ public sealed class MetaApiService : IMetaApiService
                     trimmedCallId,
                     action,
                     attempt,
-                    fullUrl);
+                    context.FullUrl);
             }
 
             await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), cancellationToken);

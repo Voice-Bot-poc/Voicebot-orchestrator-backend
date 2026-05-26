@@ -47,6 +47,8 @@ public sealed class WhatsAppTeamBackend : ILlmBackend
         string sessionId,
         byte[] audioBytes,
         string audioFileName,
+        string? phoneNumber = null,
+        bool synthesizeTts = true,
         CancellationToken ct = default)
     {
         // TODO: replace with real HTTP call to WhatsApp team endpoint.

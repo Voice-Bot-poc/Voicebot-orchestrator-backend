@@ -1,4 +1,3 @@
-using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -40,13 +39,27 @@ public sealed class FastPipelineBackend : ILlmBackend
         string sessionId,
         byte[] audioBytes,
         string audioFileName,
+        string? phoneNumber = null,
+        bool synthesizeTts = true,
         CancellationToken ct = default)
     {
         var payloadBytes = PrepareAudioPayload(audioBytes, audioFileName);
+        var clinicQueuePhoneNumber = NormalizePhoneNumber(phoneNumber, sessionId);
+        if (string.IsNullOrWhiteSpace(clinicQueuePhoneNumber))
+        {
+            throw new PipelineException(
+                "clinicqueue",
+                "ClinicQueue voice booking requires a real caller phoneNumber.");
+        }
 
         _logger.LogInformation(
-            "FastPipelineBackend: sending {Bytes} bytes (prepared from {OriginalBytes}), session={Session}, file={File}",
-            payloadBytes.Length, audioBytes.Length, sessionId, audioFileName);
+            "[STT POST] sending bytes={Bytes} preparedFrom={OriginalBytes} hasWavHeader={HasWavHeader} session={Session} phone={Phone} file={File}",
+            payloadBytes.Length,
+            audioBytes.Length,
+            HasWavHeader(payloadBytes),
+            sessionId,
+            string.IsNullOrWhiteSpace(clinicQueuePhoneNumber) ? "(none)" : clinicQueuePhoneNumber,
+            audioFileName);
 
         // Build multipart/form-data matching the Python endpoint's expected form fields:
         //   - "session_id" : string
@@ -54,6 +67,11 @@ public sealed class FastPipelineBackend : ILlmBackend
         using var formContent = new MultipartFormDataContent();
 
         formContent.Add(new StringContent(sessionId), "session_id");
+        if (!string.IsNullOrWhiteSpace(clinicQueuePhoneNumber))
+        {
+            formContent.Add(new StringContent(clinicQueuePhoneNumber), "phone_number");
+        }
+        formContent.Add(new StringContent(synthesizeTts ? "true" : "false"), "synthesize_tts");
 
         var fileContent = new ByteArrayContent(payloadBytes);
         fileContent.Headers.ContentType =
@@ -64,6 +82,11 @@ public sealed class FastPipelineBackend : ILlmBackend
         try
         {
             response = await _http.PostAsync("/process", formContent, ct);
+            _logger.LogInformation(
+                "[STT POST] response status={StatusCode} session={Session} file={File}",
+                (int)response.StatusCode,
+                sessionId,
+                audioFileName);
         }
         catch (HttpRequestException ex)
         {
@@ -133,21 +156,6 @@ public sealed class FastPipelineBackend : ILlmBackend
             throw new PipelineException(stage, detail);
         }
 
-        if (response.StatusCode == HttpStatusCode.NoContent)
-        {
-            _logger.LogInformation(
-                "FastPipelineBackend: pipeline busy for session={Session}; dropping current chunk.",
-                sessionId);
-
-            return new LlmBackendResponse(
-                Transcript: string.Empty,
-                ResponseText: string.Empty,
-                AudioBase64: string.Empty,
-                AudioFormat: "wav",
-                LatencyMs: new Dictionary<string, int>()
-            );
-        }
-
         // Deserialize the Python response envelope.
         PythonProcessResponse? body;
         try
@@ -163,11 +171,19 @@ public sealed class FastPipelineBackend : ILlmBackend
         if (body is null)
             throw new PipelineException("deserialization", "Python service returned an empty body.");
 
+        _logger.LogInformation(
+            "[STT POST] parsed session={Session} transcriptChars={TranscriptChars} responseChars={ResponseChars} audioBytesBase64Chars={AudioChars} latency={Latency}",
+            sessionId,
+            body.Transcript?.Length ?? 0,
+            body.ResponseText?.Length ?? 0,
+            body.AudioBase64?.Length ?? 0,
+            body.LatencyMs is null ? "(none)" : string.Join(",", body.LatencyMs.Select(kvp => $"{kvp.Key}={kvp.Value}")));
+
         return new LlmBackendResponse(
-            Transcript:   body.Transcript,
-            ResponseText: body.ResponseText,
-            AudioBase64:  body.AudioBase64,
-            AudioFormat:  body.AudioFormat,
+            Transcript:   body.Transcript ?? string.Empty,
+            ResponseText: body.ResponseText ?? string.Empty,
+            AudioBase64:  body.AudioBase64 ?? string.Empty,
+            AudioFormat:  body.AudioFormat ?? string.Empty,
             LatencyMs:    body.LatencyMs ?? new Dictionary<string, int>()
         );
     }
@@ -187,6 +203,26 @@ public sealed class FastPipelineBackend : ILlmBackend
             audioFileName);
 
         return WrapPcmWithWavHeader(audioBytes, sampleRate: 16000, channels: 1);
+    }
+
+    private static string NormalizePhoneNumber(string? raw, string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = raw.Trim();
+        if (trimmed.StartsWith("voice:", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "Unknown", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, sessionId, StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Any(char.IsLetter))
+        {
+            return string.Empty;
+        }
+
+        var digitsOnly = new string(trimmed.Where(char.IsDigit).ToArray());
+        return digitsOnly.Length is >= 10 and <= 15 ? digitsOnly : string.Empty;
     }
 
     private static bool HasWavHeader(byte[] data)

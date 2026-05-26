@@ -45,7 +45,12 @@ using Microsoft.Extensions.Logging;
             try
             {
                 // string audiobytestostring = Encoding.UTF8.GetString(request.AudioData);
-                result = await _backend.ProcessAsync(sessionId, request.AudioData, request.FileName);
+                result = await _backend.ProcessAsync(
+                    sessionId,
+                    request.AudioData,
+                    request.FileName,
+                    request.PhoneNumber,
+                    synthesizeTts: !request.PreferStreamingTts);
             }
             catch (PipelineException)
             {

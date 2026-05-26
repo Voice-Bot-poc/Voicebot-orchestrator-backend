@@ -15,6 +15,7 @@ public class AudioUploadRequest
 {
     public IFormFile? File { get; set; }
     public string? SessionId { get; set; }
+    public string? PhoneNumber { get; set; }
 }
 
 [ApiController]
@@ -90,7 +91,8 @@ public class VoiceController : ControllerBase
         {
             AudioData = memoryStream.ToArray(),
             FileName = file.FileName,
-            SessionID = sessionId
+            SessionID = sessionId,
+            PhoneNumber = NormalizePhoneNumber(req.PhoneNumber)
         };
 
         try
@@ -226,6 +228,15 @@ public class VoiceController : ControllerBase
         {
             var callId = offer.Id!;
             var remoteSdp = offer.Session!.Sdp!;
+            
+            // DEBUG: Log all phone fields from webhook
+            _logger.LogInformation(
+                "VoiceController: Raw webhook fields - From={From}, FromPhoneNumber={FromPhoneNumber}, Caller={Caller}, WaId={WaId}",
+                offer.From ?? "(null)",
+                offer.FromPhoneNumber ?? "(null)", 
+                offer.Caller ?? "(null)",
+                offer.WaId ?? "(null)");
+            
             var callerNumber = offer.ExtractCallerNumber() ?? payload.FindCallerNumber();
 
             if (!string.IsNullOrWhiteSpace(callerNumber))
@@ -246,7 +257,7 @@ public class VoiceController : ControllerBase
                 var initStopwatch = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
-                    await _webRtcHandler.InitializeSessionAsync(callId, remoteSdp);
+                    await _webRtcHandler.InitializeSessionAsync(callId, remoteSdp, callerNumber);
                     _logger.LogInformation(
                         "VoiceController: InitializeSessionAsync completed callId={CallId} elapsedMs={ElapsedMs}",
                         callId,
@@ -403,6 +414,29 @@ public class VoiceController : ControllerBase
         return _callerNumbersByCallId.TryGetValue(callId, out var number)
             ? number
             : null;
+    }
+
+    private static string NormalizePhoneNumber(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = raw.Trim();
+        if (trimmed.StartsWith("voice:", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "Unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
+        if (trimmed.Any(char.IsLetter))
+        {
+            return string.Empty;
+        }
+
+        var digitsOnly = new string(trimmed.Where(char.IsDigit).ToArray());
+        return digitsOnly.Length is >= 10 and <= 15 ? digitsOnly : string.Empty;
     }
 
     private static string FingerprintToken(string? token)

@@ -11,13 +11,14 @@ public sealed class SessionManager : ISessionManager
     public bool TryGet(string callId, out WebRtcSessionState state)
         => _sessions.TryGetValue(callId, out state!);
 
-    public WebRtcSessionState CreateOrUpdate(string callId, string sdpOffer)
+    public WebRtcSessionState CreateOrUpdate(string callId, string sdpOffer, string? phoneNumber = null)
     {
         var session = _sessions.AddOrUpdate(
             callId,
             _ => new WebRtcSessionState
             {
                 CallId = callId,
+                PhoneNumber = phoneNumber ?? string.Empty,
                 SdpOffer = sdpOffer,
                 CreatedAtUtc = DateTime.UtcNow,
                 LastActivityUtc = DateTime.UtcNow,
@@ -26,6 +27,10 @@ public sealed class SessionManager : ISessionManager
             (_, existing) =>
             {
                 existing.SdpOffer = sdpOffer;
+                if (!string.IsNullOrWhiteSpace(phoneNumber))
+                {
+                    existing.PhoneNumber = phoneNumber;
+                }
                 existing.LastActivityUtc = DateTime.UtcNow;
                 existing.IsActive = true;
                 return existing;

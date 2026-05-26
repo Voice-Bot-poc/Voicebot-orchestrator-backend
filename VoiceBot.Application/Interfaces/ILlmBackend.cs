@@ -55,5 +55,7 @@ public interface ILlmBackend
         string sessionId,
         byte[] audioBytes,
         string audioFileName,
+        string? phoneNumber = null,
+        bool synthesizeTts = true,
         CancellationToken ct = default);
 }
