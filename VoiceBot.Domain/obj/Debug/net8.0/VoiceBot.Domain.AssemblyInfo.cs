@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("VoiceBot.Domain")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+f55767157e1244576d1af598693c2ef496986e59")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+978889e2cb2a7893b121a0080b45f4791012a462")]
 [assembly: System.Reflection.AssemblyProductAttribute("VoiceBot.Domain")]
 [assembly: System.Reflection.AssemblyTitleAttribute("VoiceBot.Domain")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
