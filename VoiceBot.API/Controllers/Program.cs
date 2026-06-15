@@ -6,6 +6,7 @@ using VoiceBot.API.Services;
 using VoiceBot.Infrastructure.Backends;
 using VoiceBot.Infrastructure.ExternalApis;
 using VoiceBot.Infrastructure.Services;
+using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -101,6 +102,24 @@ logger.LogInformation("🎯 VoiceOrchestrator registered");
 builder.Services.Configure<MetaApiOptions>(builder.Configuration.GetSection("Meta:Api"));
 builder.Services.Configure<MetaWebhookOptions>(builder.Configuration.GetSection("Meta:Webhook"));
 builder.Services.Configure<WebRtcOptions>(builder.Configuration.GetSection("WebRtc"));
+
+
+builder.Services.AddSingleton<FillerAudioCacheService>();
+builder.Services.AddHostedService<FillerAudioCacheService>(provider => provider.GetRequiredService<FillerAudioCacheService>());
+
+// Redis for filler language lookup (STT writes voice:{sessionId}:language)
+try
+{
+    var redisConnectionString = builder.Configuration["VoiceBot:RedisConnectionString"] ?? "localhost:6379";
+    var redisMultiplexer = ConnectionMultiplexer.Connect(redisConnectionString);
+    builder.Services.AddSingleton<IConnectionMultiplexer>(redisMultiplexer);
+    logger.LogInformation("✅ Redis connected for filler language lookup: {Redis}", redisConnectionString);
+}
+catch (Exception ex)
+{
+    logger.LogWarning("⚠️ Redis connection failed (filler will default to English): {Error}", ex.Message);
+    // WebRtcHandler constructor accepts IConnectionMultiplexer? = null, so this is safe
+}
 
 builder.Services.AddSingleton<ISessionManager, SessionManager>();
 builder.Services.AddSingleton<IMetaApiService, MetaApiService>();
