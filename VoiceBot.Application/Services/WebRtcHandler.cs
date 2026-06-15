@@ -21,6 +21,7 @@ using VoiceBot.Application.Interfaces;
 using VoiceBot.Application.Models;
 using VoiceBot.Application.Options;
 using VoiceBot.Domain.Models;
+using StackExchange.Redis;
 
 namespace VoiceBot.Application.Services;
 
@@ -38,6 +39,20 @@ internal enum UtteranceLifecycle
     SpeechDetected,
     Speaking,
     Finalized
+}
+
+internal enum InterruptReason
+{
+    BargeIn,
+    TtsReady,
+    Error
+}
+
+internal enum PlaybackItemType
+{
+    TTS,
+    Instruction,
+    HoldTune
 }
 
 public sealed class WebRtcHandler : IWebRtcHandler
@@ -69,6 +84,9 @@ public sealed class WebRtcHandler : IWebRtcHandler
         public Task? TurnLoop { get; set; }
         public Task? OutputLoop { get; set; }
         public CancellationTokenSource? PlaybackCts { get; set; }
+        public TtsPlaybackItem? CurrentPlaybackItem { get; set; }
+        public byte[]? CachedHoldTunePcm { get; set; }
+        public int HoldTuneOffset { get; set; }
         public double LastOutboundRms { get; set; }
         public long LastOutboundTicks { get; set; }
         public short[] LastOutbound16kFrame { get; } = new short[320];
@@ -91,13 +109,16 @@ public sealed class WebRtcHandler : IWebRtcHandler
 
     private sealed record PipelineChunk(int ChunkNumber, byte[] AudioBytes);
 
-    private sealed record TtsPlaybackItem(int ChunkNumber, byte[] AudioBytes, string? Text = null)
+    private sealed record TtsPlaybackItem(int ChunkNumber, byte[] AudioBytes, string? Text = null, PlaybackItemType ItemType = PlaybackItemType.TTS, bool IsPcm = false)
     {
-        public static TtsPlaybackItem FromAudio(int chunkNumber, byte[] audioBytes)
-            => new(chunkNumber, audioBytes);
+        public static TtsPlaybackItem FromAudio(int chunkNumber, byte[] audioBytes, PlaybackItemType itemType = PlaybackItemType.TTS)
+            => new(chunkNumber, audioBytes, ItemType: itemType);
 
-        public static TtsPlaybackItem FromText(int chunkNumber, string text)
-            => new(chunkNumber, Array.Empty<byte>(), text);
+        public static TtsPlaybackItem FromText(int chunkNumber, string text, PlaybackItemType itemType = PlaybackItemType.TTS)
+            => new(chunkNumber, Array.Empty<byte>(), text, itemType);
+
+        public static TtsPlaybackItem FromPcm(int chunkNumber, byte[] pcmBytes, PlaybackItemType itemType = PlaybackItemType.TTS)
+            => new(chunkNumber, pcmBytes, ItemType: itemType, IsPcm: true);
     }
 
     private readonly record struct FinalizedUtterance(byte[] AudioBytes, int DurationMs, string Reason);
@@ -675,6 +696,8 @@ public sealed class WebRtcHandler : IWebRtcHandler
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IOptions<WebRtcOptions> _options;
     private readonly ILogger<WebRtcHandler> _logger;
+    private readonly FillerAudioCacheService _fillerCache;
+    private readonly IConnectionMultiplexer? _redis;
     private readonly Dictionary<string, PeerSession> _peerSessions = new();
     private readonly object _peerLock = new();
     private readonly HashSet<string> _preAcceptSent = new(StringComparer.Ordinal);
@@ -686,13 +709,17 @@ public sealed class WebRtcHandler : IWebRtcHandler
         IMetaApiService metaApiService,
         IServiceScopeFactory scopeFactory,
         IOptions<WebRtcOptions> options,
-        ILogger<WebRtcHandler> logger)
+        ILogger<WebRtcHandler> logger,
+        FillerAudioCacheService fillerCache,
+        IConnectionMultiplexer? redis = null)
     {
         _sessionManager = sessionManager;
         _metaApiService = metaApiService;
         _scopeFactory = scopeFactory;
         _options = options;
         _logger = logger;
+        _fillerCache = fillerCache;
+        _redis = redis;
     }
 
     public async Task<string> InitializeSessionAsync(string callId, string sdpOffer, string? phoneNumber = null, CancellationToken cancellationToken = default)
@@ -1214,6 +1241,9 @@ public sealed class WebRtcHandler : IWebRtcHandler
                 using var ttsTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 ttsTimeoutCts.CancelAfter(TimeSpan.FromMilliseconds(_options.Value.TtsResponseTimeout));
 
+                // ── Filler audio: wait for STT to finish and play while LLM processes ──
+                _ = FetchAndPlayFillerAsync(peer, peer.CallId, chunk.ChunkNumber, cancellationToken);
+
                 try
                 {
                     var (_, text, audio) = await orchestrator.ProcessAudioAsync(request);
@@ -1223,6 +1253,10 @@ public sealed class WebRtcHandler : IWebRtcHandler
                         chunk.ChunkNumber,
                         text?.Length ?? 0,
                         audio?.Length ?? 0);
+
+                    // Note: We no longer interrupt the hold tune here. 
+                    // Instead, we enqueue the TTS item, which breaks the HoldTune loop,
+                    // and then StreamTtsTextToCallerAsync continues playing the hold tune until the first bytes arrive!
 
                     if (!string.IsNullOrWhiteSpace(text))
                     {
@@ -1235,6 +1269,7 @@ public sealed class WebRtcHandler : IWebRtcHandler
                 }
                 catch (OperationCanceledException) when (ttsTimeoutCts.IsCancellationRequested)
                 {
+                    InterruptPlayback(peer, InterruptReason.Error); // Stop filler on timeout too
                     _logger.LogWarning(
                         "WebRtcHandler: turn response timeout callId={CallId}, chunk={Chunk}",
                         session.CallId,
@@ -1246,6 +1281,7 @@ public sealed class WebRtcHandler : IWebRtcHandler
                 }
                 catch (Exception ex)
                 {
+                    InterruptPlayback(peer, InterruptReason.Error); // Stop filler on error too
                     _logger.LogError(
                         ex,
                         "WebRtcHandler: turn processing failed callId={CallId}, chunk={Chunk}",
@@ -2035,7 +2071,7 @@ public sealed class WebRtcHandler : IWebRtcHandler
                 var interrupted = peer.TurnManager.MarkUserSpeech(decision.HasSpeech, decision.IsInterruption);
                 if (interrupted)
                 {
-                    InterruptPlayback(peer);
+                    InterruptPlayback(peer, InterruptReason.BargeIn);
                     _logger.LogInformation(
                         "WebRtcHandler: caller interrupted assistant playback callId={CallId} interruptions={Interruptions} rms={Rms:F1} webrtc={WebRtc:F2} silero={Silero:F2}",
                         callId,
@@ -2140,6 +2176,7 @@ public sealed class WebRtcHandler : IWebRtcHandler
                     lock (peer.PlaybackLock)
                     {
                         peer.PlaybackCts = playbackCts;
+                        peer.CurrentPlaybackItem = item;
                     }
 
                     try
@@ -2160,6 +2197,10 @@ public sealed class WebRtcHandler : IWebRtcHandler
                             if (ReferenceEquals(peer.PlaybackCts, playbackCts))
                             {
                                 peer.PlaybackCts = null;
+                            }
+                            if (ReferenceEquals(peer.CurrentPlaybackItem, item))
+                            {
+                                peer.CurrentPlaybackItem = null;
                             }
                         }
                     }
@@ -2208,14 +2249,21 @@ public sealed class WebRtcHandler : IWebRtcHandler
     private async Task PlayTtsAudioToCallerAsync(PeerSession peer, TtsPlaybackItem item, CancellationToken cancellationToken)
     {
         byte[] pcm48k;
-        try
+        if (item.IsPcm)
         {
-            pcm48k = ConvertToPcm48kMono16(item.AudioBytes);
+            pcm48k = item.AudioBytes;
         }
-        catch (Exception ex)
+        else
         {
-            _logger.LogError(ex, "WebRtcHandler: failed to convert TTS audio to PCM callId={CallId}", peer.CallId);
-            return;
+            try
+            {
+                pcm48k = ConvertToPcm48kMono16(item.AudioBytes);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "WebRtcHandler: failed to convert TTS audio to PCM callId={CallId}", peer.CallId);
+                return;
+            }
         }
 
         if (pcm48k.Length == 0)
@@ -2246,14 +2294,32 @@ public sealed class WebRtcHandler : IWebRtcHandler
         var pcmFrame = new short[samplesPerFrame];
         var opusPcmFrame = new short[samplesPerFrame * WebRtcOpusChannels];
 
-        var offset = 0;
+        var offset = (item.ItemType == PlaybackItemType.HoldTune) ? peer.HoldTuneOffset : 0;
         var packetsSent = 0;
         var encodeFailures = 0;
 
         try
         {
-            while (offset < pcm48k.Length && !cancellationToken.IsCancellationRequested)
+            while (!cancellationToken.IsCancellationRequested)
             {
+                if (item.ItemType == PlaybackItemType.HoldTune && peer.OutputQueue.Reader.TryPeek(out _))
+                {
+                    // A new TTS item has been enqueued! Break the hold tune loop.
+                    break;
+                }
+
+                if (offset >= pcm48k.Length)
+                {
+                    if (item.ItemType == PlaybackItemType.HoldTune)
+                    {
+                        offset = 0; // Loop the hold tune!
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+
                 var remaining = pcm48k.Length - offset;
                 var copyBytes = Math.Min(frameBytes, remaining);
 
@@ -2316,6 +2382,10 @@ public sealed class WebRtcHandler : IWebRtcHandler
         }
         finally
         {
+            if (item.ItemType == PlaybackItemType.HoldTune)
+            {
+                peer.HoldTuneOffset = offset;
+            }
             peer.TurnManager.CompleteAssistantSpeech();
         }
     }
@@ -2342,10 +2412,17 @@ public sealed class WebRtcHandler : IWebRtcHandler
                 item.ChunkNumber,
                 text.Length);
 
-            using var response = await client.PostAsJsonAsync(
-                "/tts/pcm-stream",
-                new StreamingTtsRequest(text, peer.CallId),
-                cancellationToken);
+            var requestMessage = new HttpRequestMessage(HttpMethod.Post, "/tts/pcm-stream")
+            {
+                Content = JsonContent.Create(new StreamingTtsRequest(text, peer.CallId))
+            };
+
+            var postTask = client.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+
+            // While waiting for the HTTP POST and Edge-TTS to generate the first chunks, play hold tune
+            await PlayHoldTuneWhileWaitingAsync(peer, postTask, cancellationToken);
+
+            using var response = await postTask;
 
             _logger.LogInformation(
                 "[TTS STREAM] response callId={CallId} chunk={Chunk} status={StatusCode} contentType={ContentType}",
@@ -2373,8 +2450,14 @@ public sealed class WebRtcHandler : IWebRtcHandler
         }
     }
 
-    private async Task StreamPcm48kToRtpAsync(PeerSession peer, Stream stream, int chunkNumber, CancellationToken cancellationToken)
+    private async Task PlayHoldTuneWhileWaitingAsync(PeerSession peer, Task waitTask, CancellationToken cancellationToken)
     {
+        var pcm48k = peer.CachedHoldTunePcm;
+        if (pcm48k is null || pcm48k.Length == 0)
+        {
+            return;
+        }
+
         const int samplesPerFrame = 960;
         const int bytesPerSample = 2;
         const int frameBytes = samplesPerFrame * bytesPerSample;
@@ -2384,18 +2467,93 @@ public sealed class WebRtcHandler : IWebRtcHandler
         var encoder = new OpusEncoder(WebRtcOpusSampleRate, WebRtcOpusChannels, OpusApplication.OPUS_APPLICATION_AUDIO);
         #pragma warning restore CS0618
 
-        var readBuffer = new byte[8192];
-        var pcmByteQueue = new Queue<byte>(frameBytes * 4);
+        var encodedBuffer = new byte[4000];
         var pcmFrame = new short[samplesPerFrame];
         var opusPcmFrame = new short[samplesPerFrame * WebRtcOpusChannels];
+        var offset = peer.HoldTuneOffset;
+
+        while (!waitTask.IsCompleted && !cancellationToken.IsCancellationRequested)
+        {
+            if (offset >= pcm48k.Length)
+            {
+                offset = 0;
+            }
+
+            var remaining = pcm48k.Length - offset;
+            var copyBytes = Math.Min(frameBytes, remaining);
+
+            Array.Clear(pcmFrame, 0, pcmFrame.Length);
+            Buffer.BlockCopy(pcm48k, offset, pcmFrame, 0, copyBytes);
+
+            ApplyGainInPlace(pcmFrame, GetPlaybackGain(peer, gainMultiplier));
+
+            ExpandMonoToWebRtcChannels(pcmFrame, opusPcmFrame);
+            var encodedLength = encoder.Encode(opusPcmFrame.AsSpan(), samplesPerFrame, encodedBuffer.AsSpan(), encodedBuffer.Length);
+
+            if (encodedLength > 0)
+            {
+                var payload = new byte[encodedLength];
+                Buffer.BlockCopy(encodedBuffer, 0, payload, 0, encodedLength);
+                peer.PeerConnection.SendAudio(960u, payload);
+                Interlocked.Increment(ref peer.OutboundRtpPackets);
+            }
+
+            offset += copyBytes;
+
+            try
+            {
+                await Task.Delay(20, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+        peer.HoldTuneOffset = offset;
+    }
+
+    private async Task StreamPcm48kToRtpAsync(PeerSession peer, Stream stream, int chunkNumber, CancellationToken cancellationToken)
+    {
+        const int targetSamplesPerFrame = 960;  // 20ms at 48kHz
+        const int sourceSamplesPerFrame = 320;  // 20ms at 16kHz
+        const int bytesPerSample = 2;
+        const int sourceFrameBytes = sourceSamplesPerFrame * bytesPerSample; // 640 bytes
+        var gainMultiplier = Math.Max(1f, _options.Value.TtsOutputGainMultiplier);
+
+        #pragma warning disable CS0618
+        var encoder = new OpusEncoder(WebRtcOpusSampleRate, WebRtcOpusChannels, OpusApplication.OPUS_APPLICATION_AUDIO);
+        #pragma warning restore CS0618
+
+        var readBuffer = new byte[8192];
+        var pcmByteQueue = new Queue<byte>(sourceFrameBytes * 8);
+        var sourcePcm16k = new short[sourceSamplesPerFrame];
+        var pcmFrame = new short[targetSamplesPerFrame];
+        var opusPcmFrame = new short[targetSamplesPerFrame * WebRtcOpusChannels];
         var encodedBuffer = new byte[4000];
         var packetsSent = 0;
         var encodeFailures = 0;
         var totalPcmStreamBytes = 0;
 
+        var isFirstRead = true;
+
         while (!cancellationToken.IsCancellationRequested)
         {
-            var bytesRead = await stream.ReadAsync(readBuffer.AsMemory(0, readBuffer.Length), cancellationToken);
+            int bytesRead;
+            if (isFirstRead)
+            {
+                isFirstRead = false;
+                var readTask = stream.ReadAsync(readBuffer.AsMemory(0, readBuffer.Length), cancellationToken).AsTask();
+                
+                // Keep playing hold tune while waiting for the first chunk of actual speech data from the stream
+                await PlayHoldTuneWhileWaitingAsync(peer, readTask, cancellationToken);
+                
+                bytesRead = await readTask;
+            }
+            else
+            {
+                bytesRead = await stream.ReadAsync(readBuffer.AsMemory(0, readBuffer.Length), cancellationToken);
+            }
+
             if (bytesRead == 0)
             {
                 break;
@@ -2407,21 +2565,32 @@ public sealed class WebRtcHandler : IWebRtcHandler
                 pcmByteQueue.Enqueue(readBuffer[i]);
             }
 
-            while (pcmByteQueue.Count >= frameBytes && !cancellationToken.IsCancellationRequested)
+            while (pcmByteQueue.Count >= sourceFrameBytes && !cancellationToken.IsCancellationRequested)
             {
-                var frameBytesBuffer = new byte[frameBytes];
-                for (var i = 0; i < frameBytes; i++)
+                var frameBytesBuffer = new byte[sourceFrameBytes];
+                for (var i = 0; i < sourceFrameBytes; i++)
                 {
                     frameBytesBuffer[i] = pcmByteQueue.Dequeue();
                 }
 
-                Buffer.BlockCopy(frameBytesBuffer, 0, pcmFrame, 0, frameBytes);
+                Buffer.BlockCopy(frameBytesBuffer, 0, sourcePcm16k, 0, sourceFrameBytes);
+
+                // Upsample 16kHz to 48kHz (3x interpolation)
+                var outIndex = 0;
+                for (var i = 0; i < sourcePcm16k.Length; i++)
+                {
+                    var sample = sourcePcm16k[i];
+                    pcmFrame[outIndex++] = sample;
+                    pcmFrame[outIndex++] = sample;
+                    pcmFrame[outIndex++] = sample;
+                }
+
                 ApplyGainInPlace(pcmFrame, GetPlaybackGain(peer, gainMultiplier));
 
                 ExpandMonoToWebRtcChannels(pcmFrame, opusPcmFrame);
                 var encodedLength = encoder.Encode(
                     opusPcmFrame.AsSpan(),
-                    samplesPerFrame,
+                    targetSamplesPerFrame,
                     encodedBuffer.AsSpan(),
                     encodedBuffer.Length);
 
@@ -2440,9 +2609,9 @@ public sealed class WebRtcHandler : IWebRtcHandler
                             peer.CallId,
                             packetCount,
                             chunkNumber,
-                            frameBytes,
+                            sourceFrameBytes,
                             encodedLength,
-                            samplesPerFrame,
+                            targetSamplesPerFrame,
                             ComputeAudioRms(pcmFrame));
                     }
                 }
@@ -2457,12 +2626,24 @@ public sealed class WebRtcHandler : IWebRtcHandler
 
         if (pcmByteQueue.Count > 0 && !cancellationToken.IsCancellationRequested)
         {
-            Array.Clear(pcmFrame, 0, pcmFrame.Length);
+            // Pad remainder with silence so it forms a complete 20ms frame at 16kHz
+            Array.Clear(sourcePcm16k, 0, sourcePcm16k.Length);
             var tail = pcmByteQueue.ToArray();
-            Buffer.BlockCopy(tail, 0, pcmFrame, 0, Math.Min(tail.Length, frameBytes));
+            Buffer.BlockCopy(tail, 0, sourcePcm16k, 0, Math.Min(tail.Length, sourceFrameBytes));
+
+            // Upsample remainder
+            var outIndex = 0;
+            for (var i = 0; i < sourcePcm16k.Length; i++)
+            {
+                var sample = sourcePcm16k[i];
+                pcmFrame[outIndex++] = sample;
+                pcmFrame[outIndex++] = sample;
+                pcmFrame[outIndex++] = sample;
+            }
+
             ApplyGainInPlace(pcmFrame, GetPlaybackGain(peer, gainMultiplier));
             ExpandMonoToWebRtcChannels(pcmFrame, opusPcmFrame);
-            var encodedLength = encoder.Encode(opusPcmFrame.AsSpan(), samplesPerFrame, encodedBuffer.AsSpan(), encodedBuffer.Length);
+            var encodedLength = encoder.Encode(opusPcmFrame.AsSpan(), targetSamplesPerFrame, encodedBuffer.AsSpan(), encodedBuffer.Length);
             if (encodedLength > 0)
             {
                 var payload = new byte[encodedLength];
@@ -2600,23 +2781,56 @@ public sealed class WebRtcHandler : IWebRtcHandler
         }
     }
 
-    private static void InterruptPlayback(PeerSession peer)
+    private static void InterruptPlayback(PeerSession peer, InterruptReason reason)
     {
-        peer.TurnManager.CancelAssistantSpeech();
-
-        lock (peer.PlaybackLock)
+        if (reason != InterruptReason.TtsReady)
         {
-            try
+            peer.TurnManager.CancelAssistantSpeech();
+
+            lock (peer.PlaybackLock)
             {
-                peer.PlaybackCts?.Cancel();
+                try
+                {
+                    peer.PlaybackCts?.Cancel();
+                }
+                catch
+                {
+                }
             }
-            catch
+
+            while (peer.OutputQueue.Reader.TryRead(out _))
             {
             }
         }
-
-        while (peer.OutputQueue.Reader.TryRead(out _))
+        else
         {
+            // TtsReady: gracefully interrupt only the hold tune
+            lock (peer.PlaybackLock)
+            {
+                if (peer.CurrentPlaybackItem?.ItemType == PlaybackItemType.HoldTune)
+                {
+                    try
+                    {
+                        peer.PlaybackCts?.Cancel();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            var itemsToKeep = new System.Collections.Generic.List<TtsPlaybackItem>();
+            while (peer.OutputQueue.Reader.TryRead(out var item))
+            {
+                if (item.ItemType != PlaybackItemType.HoldTune)
+                {
+                    itemsToKeep.Add(item);
+                }
+            }
+            foreach (var item in itemsToKeep)
+            {
+                peer.OutputQueue.Writer.TryWrite(item);
+            }
         }
     }
 
@@ -2656,6 +2870,124 @@ public sealed class WebRtcHandler : IWebRtcHandler
         }
     }
 
+    // ── Filler audio: fetch from Python /filler and play while pipeline runs ─
+    private async Task FetchAndPlayFillerAsync(PeerSession peer, string sessionId, int chunkNumber, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var language = "en";
+            var transcript = string.Empty;
+
+            if (_redis != null && !string.IsNullOrEmpty(sessionId))
+            {
+                var sub = _redis.GetSubscriber();
+                var channel = new RedisChannel($"stt_ready:{sessionId}:{chunkNumber}", RedisChannel.PatternMode.Literal);
+                
+                var tcs = new TaskCompletionSource<(string Language, string Transcript)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                
+                await sub.SubscribeAsync(channel, (ch, msg) => {
+                    try {
+                        var doc = System.Text.Json.JsonDocument.Parse(msg.ToString());
+                        var lang = doc.RootElement.GetProperty("language").GetString() ?? "en";
+                        var trans = doc.RootElement.GetProperty("transcript").GetString() ?? "";
+                        tcs.TrySetResult((lang, trans));
+                    } catch {
+                        tcs.TrySetResult(("en", ""));
+                    }
+                });
+
+                // Wait for STT to finish, but timeout after 3 seconds just in case
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+
+                try {
+                    await using var reg = timeoutCts.Token.Register(() => tcs.TrySetCanceled());
+                    var result = await tcs.Task;
+                    language = result.Language;
+                    transcript = result.Transcript;
+                    
+                    _logger.LogInformation("[FILLER] STT ready received via PubSub sessionId={SessionId} chunk={Chunk} language={Language} transcriptPreview={Preview}", sessionId, chunkNumber, language, transcript.Length > 20 ? transcript[..20] : transcript);
+                }
+                catch (OperationCanceledException)
+                {
+                    _logger.LogWarning("[FILLER] Wait for STT PubSub timed out sessionId={SessionId} chunk={Chunk}, defaulting to en", sessionId, chunkNumber);
+                }
+                finally
+                {
+                    await sub.UnsubscribeAsync(channel);
+                }
+            }
+
+            string sttLang = "unknown";
+            string ttsLang = "unknown";
+            if (_redis != null && !string.IsNullOrEmpty(sessionId))
+            {
+                try
+                {
+                    var db = _redis.GetDatabase();
+                    var redisStt = await db.StringGetAsync($"voice:{sessionId}:language");
+                    var redisTts = await db.StringGetAsync($"voice:{sessionId}:tts_language");
+                    if (redisStt.HasValue) sttLang = redisStt.ToString();
+                    if (redisTts.HasValue) ttsLang = redisTts.ToString();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "[FILLER] Failed to read debug language from Redis");
+                }
+            }
+
+            _logger.LogInformation(
+                "[FILLER_DEBUG] session={SessionId} stt_lang={SttLang} tts_lang={TtsLang} selected_filler_lang={SelectedLang}",
+                sessionId,
+                sttLang,
+                ttsLang,
+                language
+            );
+
+            var (instructionPcm, holdTunePcm) = _fillerCache.GetFillerPcm(transcript, language);
+
+            if (instructionPcm == null && holdTunePcm == null)
+            {
+                _logger.LogInformation("[FILLER] filler disabled or empty cache callId={CallId}", peer.CallId);
+                return;
+            }
+
+            // Phase 1: Play instruction clip (e.g., "One moment please...")
+            if (instructionPcm != null && instructionPcm.Length > 0)
+            {
+                _logger.LogInformation(
+                    "[FILLER] playing instruction clip callId={CallId} bytes={Bytes}",
+                    peer.CallId, instructionPcm.Length);
+                
+                // Directly queue pre-decoded PCM
+                await peer.OutputQueue.Writer.WriteAsync(TtsPlaybackItem.FromPcm(0, instructionPcm, PlaybackItemType.Instruction), cancellationToken);
+            }
+
+            // Phase 2: Play hold tune (gentle background audio)
+            if (holdTunePcm != null && holdTunePcm.Length > 0)
+            {
+                peer.CachedHoldTunePcm = holdTunePcm;
+
+                _logger.LogInformation(
+                    "[FILLER] playing hold tune callId={CallId} bytes={Bytes}",
+                    peer.CallId, holdTunePcm.Length);
+                
+                // Directly queue pre-decoded PCM
+                await peer.OutputQueue.Writer.WriteAsync(TtsPlaybackItem.FromPcm(0, holdTunePcm, PlaybackItemType.HoldTune), cancellationToken);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Pipeline responded before filler could play — this is fine
+            _logger.LogInformation("[FILLER] cancelled (pipeline responded first) callId={CallId}", peer.CallId);
+        }
+        catch (Exception ex)
+        {
+            // Filler failure must never block the real response
+            _logger.LogWarning(ex, "[FILLER] failed to fetch/play filler callId={CallId}", peer.CallId);
+        }
+    }
+
     private sealed class SynthesiseResponse
     {
         [JsonPropertyName("audio_base64")]
@@ -2665,6 +2997,20 @@ public sealed class WebRtcHandler : IWebRtcHandler
     private sealed record StreamingTtsRequest(
         [property: JsonPropertyName("text")] string Text,
         [property: JsonPropertyName("session_id")] string SessionId);
+
+    // ── Filler audio DTOs ────────────────────────────────────────────────
+    private sealed record FillerRequest(
+        [property: JsonPropertyName("transcript")] string Transcript,
+        [property: JsonPropertyName("session_id")] string SessionId);
+
+    private sealed class FillerResponse
+    {
+        [JsonPropertyName("instruction_b64")] public string InstructionB64 { get; set; } = "";
+        [JsonPropertyName("instruction_ms")] public int InstructionMs { get; set; }
+        [JsonPropertyName("tune_b64")] public string TuneB64 { get; set; } = "";
+        [JsonPropertyName("tune_ms")] public int TuneMs { get; set; }
+        [JsonPropertyName("enabled")] public bool Enabled { get; set; }
+    }
 
     private byte[] ConvertToPcm48kMono16(byte[] audioBytes)
     {
